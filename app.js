@@ -1,5 +1,5 @@
 
-const $ = s => document.querySelector(s);
+const $ = selector => document.querySelector(selector);
 
 const messagesEl = $('#messages');
 const welcome = $('#welcome');
@@ -13,6 +13,11 @@ let temporary = false;
 let busy = false;
 let recognition = null;
 let listening = false;
+let finalTranscript = '';
+
+function setNotice(message) {
+  $('#privacyNote').textContent = message;
+}
 
 function setMode(mode) {
   const image = mode === 'image';
@@ -54,15 +59,23 @@ function renderMessage(role, text, extraClass = '') {
   return row;
 }
 
+function resizeInput() {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 170) + 'px';
+}
+
 function resetChat() {
   stopListening();
+
   messages = [];
   messagesEl.replaceChildren();
   welcome.classList.remove('hidden');
 
-  $('#privacyNote').textContent = temporary
-    ? 'Temporary chat is on. This conversation will not be saved in this browser history.'
-    : 'Your chats stay in this browser session unless you choose to save them.';
+  setNotice(
+    temporary
+      ? 'Temporary chat is on. This conversation will not be saved in this browser history.'
+      : 'Your chats stay in this browser session unless you choose to save them.'
+  );
 }
 
 $('#newChat').addEventListener('click', resetChat);
@@ -72,14 +85,15 @@ $('#tempToggle').addEventListener('click', () => {
 
   $('#tempToggle').setAttribute('aria-pressed', String(temporary));
 
-  if (temporary) resetChat();
-
-  $('#privacyNote').textContent = temporary
-    ? 'Temporary chat is on. This conversation will not be saved in this browser history.'
-    : 'Your chats stay in this browser session unless you choose to save them.';
+  if (temporary) {
+    resetChat();
+  }
 
   const oldBanner = $('#tempBanner');
-  if (oldBanner) oldBanner.remove();
+
+  if (oldBanner) {
+    oldBanner.remove();
+  }
 
   if (temporary) {
     const banner = document.createElement('div');
@@ -87,26 +101,35 @@ $('#tempToggle').addEventListener('click', () => {
     banner.id = 'tempBanner';
     banner.textContent =
       'Temporary chat is on · This conversation is not saved to local history.';
+
     $('#chatView').prepend(banner);
   }
-});
 
-function resizeInput() {
-  input.style.height = 'auto';
-  input.style.height = Math.min(input.scrollHeight, 170) + 'px';
-}
+  setNotice(
+    temporary
+      ? 'Temporary chat is on. This conversation will not be saved in this browser history.'
+      : 'Your chats stay in this browser session unless you choose to save them.'
+  );
+});
 
 async function sendMessage(text) {
   text = text.trim();
 
-  if (!text || busy) return;
+  if (!text || busy) {
+    return;
+  }
 
   stopListening();
+
   busy = true;
   sendBtn.disabled = true;
   welcome.classList.add('hidden');
 
-  messages.push({ role: 'user', content: text });
+  messages.push({
+    role: 'user',
+    content: text
+  });
+
   renderMessage('user', text);
 
   const typing = renderMessage('assistant', 'Thinking…', 'typing');
@@ -117,28 +140,44 @@ async function sendMessage(text) {
   try {
     const response = await fetch('/api/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages })
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        messages: messages
+      })
     });
 
-    const data = await response.json();
+    let data;
+
+    try {
+      data = await response.json();
+    } catch (_) {
+      throw new Error('The server returned an invalid response. Please try again.');
+    }
 
     if (!response.ok) {
-      throw new Error(data.error || 'The request failed.');
+      throw new Error(data.error || 'The request failed. Please try again.');
     }
 
     const reply = String(data.reply || 'No response returned.');
 
-    messages.push({ role: 'assistant', content: reply });
+    messages.push({
+      role: 'assistant',
+      content: reply
+    });
 
     typing.classList.remove('typing');
     typing.querySelector('.message-content').textContent = reply;
-  } catch (err) {
+  } catch (error) {
     typing.classList.remove('typing');
+
     typing.querySelector('.message-content').textContent =
-      err.message || 'Something went wrong. Try again.';
+      error.message || 'Something went wrong. Please try again.';
+
     typing.classList.add('toast-error');
 
+    // Remove the failed user message from the request history.
     messages.pop();
   } finally {
     busy = false;
@@ -161,136 +200,150 @@ input.addEventListener('keydown', event => {
 });
 
 document.querySelectorAll('.suggestion').forEach(button => {
-  button.addEventListener('click', () => sendMessage(button.dataset.prompt));
+  button.addEventListener('click', () => {
+    sendMessage(button.dataset.prompt);
+  });
 });
 
-// Voice input: uses the browser's speech recognition support.
+// Voice input uses speech recognition provided by the browser.
 const SpeechRecognition =
   window.SpeechRecognition || window.webkitSpeechRecognition;
+
+function updateMicButton() {
+  micBtn.classList.toggle('listening', listening);
+  micBtn.setAttribute('aria-pressed', String(listening));
+  micBtn.setAttribute(
+    'aria-label',
+    listening ? 'Stop voice input' : 'Start voice input'
+  );
+  micBtn.title = listening ? 'Listening — tap to stop' : 'Speak your message';
+}
 
 function stopListening() {
   if (recognition && listening) {
     try {
       recognition.stop();
     } catch (_) {
-      // Recognition may already have stopped.
+      // The browser may have already stopped recognition.
     }
   }
 
   listening = false;
-
-  if (micBtn) {
-    micBtn.classList.remove('listening');
-    micBtn.setAttribute('aria-pressed', 'false');
-    micBtn.setAttribute('aria-label', 'Start voice input');
-    micBtn.title = 'Speak your message';
-  }
+  updateMicButton();
 }
 
-if (micBtn) {
+if (!SpeechRecognition) {
+  micBtn.title = 'Voice input is not supported by this browser';
+}
+
+micBtn.addEventListener('click', () => {
   if (!SpeechRecognition) {
-    micBtn.title = 'Voice input is not supported by this browser';
+    setNotice(
+      'Voice input is not supported by this browser. Try a browser that supports speech recognition.'
+    );
+    return;
   }
 
-  micBtn.addEventListener('click', () => {
-    if (!SpeechRecognition) {
-      $('#privacyNote').textContent =
-        'Voice input is not supported here. Try a browser that supports speech recognition.';
-      return;
-    }
+  if (listening) {
+    stopListening();
+    return;
+  }
 
-    if (listening) {
-      stopListening();
-      return;
-    }
+  try {
+    recognition = new SpeechRecognition();
+    recognition.lang = navigator.language || 'en-US';
+    recognition.continuous = false;
+    recognition.interimResults = true;
 
-    try {
-      recognition = new SpeechRecognition();
-      recognition.lang = navigator.language || 'en-US';
-      recognition.continuous = false;
-      recognition.interimResults = true;
+    finalTranscript = '';
+    const originalText = input.value.trim();
 
-      let finalTranscript = '';
+    recognition.onstart = () => {
+      listening = true;
+      updateMicButton();
 
-      recognition.onstart = () => {
-        listening = true;
-        micBtn.classList.add('listening');
-        micBtn.setAttribute('aria-pressed', 'true');
-        micBtn.setAttribute('aria-label', 'Stop voice input');
-        micBtn.title = 'Listening…';
-        $('#privacyNote').textContent =
-          'Listening… Speak clearly, then review your message before sending.';
-      };
+      setNotice(
+        'Listening… Speak clearly. Your words will appear in the message box.'
+      );
+    };
 
-      recognition.onresult = event => {
-        let interimTranscript = '';
+    recognition.onresult = event => {
+      let interimTranscript = '';
 
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const transcript = event.results[i][0].transcript;
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const transcript = event.results[i][0].transcript;
 
-          if (event.results[i].isFinal) {
-            finalTranscript += transcript + ' ';
-          } else {
-            interimTranscript += transcript;
-          }
+        if (event.results[i].isFinal) {
+          finalTranscript += transcript + ' ';
+        } else {
+          interimTranscript += transcript;
         }
+      }
 
-        input.value = (finalTranscript + interimTranscript).trimStart();
-        resizeInput();
+      const spokenText = (finalTranscript + interimTranscript).trim();
+      input.value = [originalText, spokenText].filter(Boolean).join(' ');
+      resizeInput();
+    };
+
+    recognition.onerror = event => {
+      const errors = {
+        'not-allowed':
+          'Microphone permission was denied. Allow microphone access in your browser settings.',
+        'service-not-allowed':
+          'The browser speech recognition service is not allowed.',
+        'audio-capture':
+          'No usable microphone was found on this device.',
+        'no-speech':
+          'No speech was detected. Tap the microphone and try again.',
+        'network':
+          'Speech recognition needs a network connection in this browser.',
+        'aborted':
+          'Voice input was stopped.'
       };
 
-      recognition.onerror = event => {
-        const messages = {
-          'not-allowed': 'Microphone permission was denied. Allow microphone access in your browser settings.',
-          'audio-capture': 'No usable microphone was found.',
-          'no-speech': 'No speech was detected. Tap the microphone and try again.',
-          'network': 'Speech recognition needs a network connection in this browser.'
-        };
+      setNotice(
+        errors[event.error] || `Voice input could not continue: ${event.error}.`
+      );
+    };
 
-        $('#privacyNote').textContent =
-          messages[event.error] || `Voice input error: ${event.error}.`;
-      };
+    recognition.onend = () => {
+      listening = false;
+      updateMicButton();
 
-      recognition.onend = () => {
-        listening = false;
-        micBtn.classList.remove('listening');
-        micBtn.setAttribute('aria-pressed', 'false');
-        micBtn.setAttribute('aria-label', 'Start voice input');
-        micBtn.title = 'Speak your message';
+      if (input.value.trim()) {
+        setNotice('Voice input ready. Review your message, then tap Send.');
+      } else {
+        setNotice(
+          'Voice input stopped. Tap the microphone to try again.'
+        );
+      }
+    };
 
-        if (input.value.trim()) {
-          $('#privacyNote').textContent =
-            'Voice input ready. Review your message, then tap Send.';
-        }
-      };
+    recognition.start();
+  } catch (_) {
+    listening = false;
+    updateMicButton();
 
-      recognition.start();
-    } catch (_) {
-      stopListening();
-      $('#privacyNote').textContent =
-        'Could not start voice input. Check browser microphone permissions and try again.';
-    }
-  });
-}
-
-$('#imageForm').addEventListener('submit', event => {
-  event.preventDefault();
-
-  const prompt = $('#imagePrompt').value.trim();
-
-  $('#imageNotice').textContent = prompt
-    ? 'Your prompt is ready, but image generation is not connected yet.'
-    : 'Enter a description of the image you want to create.';
-});
-
-// Keep the header and composer usable when a mobile keyboard opens.
-function updateViewportHeight() {
-  if (window.visualViewport) {
-    document.documentElement.style.setProperty(
-      '--visible-height',
-      `${window.visualViewport.height}px`
+    setNotice(
+      'Could not start voice input. Check browser microphone permissions and try again.'
     );
   }
+});
+
+// Keep the visible layout height in sync when the mobile keyboard opens.
+function updateViewportHeight() {
+  if (!window.visualViewport) {
+    document.documentElement.style.setProperty(
+      '--visible-height',
+      `${window.innerHeight}px`
+    );
+    return;
+  }
+
+  document.documentElement.style.setProperty(
+    '--visible-height',
+    `${window.visualViewport.height}px`
+  );
 }
 
 if (window.visualViewport) {
@@ -300,3 +353,14 @@ if (window.visualViewport) {
 
 window.addEventListener('resize', updateViewportHeight);
 updateViewportHeight();
+
+// Image generation is not connected yet.
+$('#imageForm').addEventListener('submit', event => {
+  event.preventDefault();
+
+  const prompt = $('#imagePrompt').value.trim();
+
+  $('#imageNotice').textContent = prompt
+    ? 'Your prompt is ready, but image generation is not connected yet.'
+    : 'Enter a description of the image you want to create.';
+});
