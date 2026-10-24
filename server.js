@@ -9,8 +9,6 @@ const API_BASE_URL = (
   'https://olyntaq-api.onrender.com'
 ).replace(/\/$/, '');
 const API_KEY = process.env.OLYNTAQ_CLIENT_API_KEY;
-
-// Website files are in the repository root.
 const PUBLIC_DIR = __dirname;
 
 const MIME = {
@@ -33,37 +31,25 @@ const server = http.createServer(async (req, res) => {
     "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; base-uri 'self'; form-action 'self'"
   );
 
-  // Secure server-side proxy to the existing OLYNTAQ API.
-  if (req.method === 'POST' && req.url === '/api/chat') {
+  const route = (req.url || '').split('?')[0];
+
+  if (
+    req.method === 'POST' &&
+    (route === '/api/chat' || route === '/api/images/generations')
+  ) {
     if (!API_KEY) {
       return sendJson(res, 503, {
-        error: 'Chat service is not configured yet.'
+        error: 'The OLYNTAQ API key is not configured on the website server.'
       });
     }
 
-    let body = '';
-    let tooLarge = false;
+    try {
+      const rawBody = await readBody(req, 100000);
+      const input = JSON.parse(rawBody || '{}');
 
-    req.on('data', chunk => {
-      body += chunk;
-      if (body.length > 100000) {
-        tooLarge = true;
-        sendJson(res, 413, { error: 'Request is too large.' });
-        req.destroy();
-      }
-    });
-
-    req.on('end', async () => {
-      if (tooLarge || res.writableEnded) return;
-
-      try {
-        const input = JSON.parse(body || '{}');
-
-        if (!Array.isArray(input.messages) ||
-            input.messages.length === 0) {
-          return sendJson(res, 400, {
-            error: 'Please enter a message.'
-          });
+      if (route === '/api/chat') {
+        if (!Array.isArray(input.messages) || !input.messages.length) {
+          return sendJson(res, 400, { error: 'Please enter a message.' });
         }
 
         const messages = input.messages.slice(-30).map(m => ({
@@ -78,7 +64,7 @@ const server = http.createServer(async (req, res) => {
           {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${API_KEY}`,
+              Authorization: `Bearer ${API_KEY}`,
               'Content-Type': 'application/json'
             },
             body: JSON.stringify({
@@ -105,18 +91,95 @@ const server = http.createServer(async (req, res) => {
           reply: data.choices?.[0]?.message?.content ||
             'No response was returned.'
         });
-      } catch (e) {
-        if (res.writableEnded) return;
+      }
 
-        return sendJson(res, 502, {
-          error: e.name === 'TimeoutError'
-            ? 'The AI took too long to respond. Try again.'
-            : 'Could not reach the AI service. Please try again.'
+      const prompt = typeof input.prompt === 'string'
+        ? input.prompt.trim()
+        : '';
+
+      if (!prompt || prompt.length > 2048) {
+        return sendJson(res, 400, {
+          error: 'Enter an image prompt between 1 and 2048 characters.'
         });
       }
-    });
 
-    return;
+      const steps = Number.isInteger(input.steps)
+        ? Math.max(1, Math.min(8, input.steps))
+        : 4;
+
+      const upstream = await fetch(
+        `${API_BASE_URL}/v1/images/generations`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${API_KEY}`,
+            'Content-Type': 'application/json',
+            Accept: 'image/png, image/jpeg, image/webp'
+          },
+          body: JSON.stringify({ prompt, steps }),
+          signal: AbortSignal.timeout(180000)
+        }
+      );
+
+      if (!upstream.ok) {
+        const text = await upstream.text();
+        let message = 'Image generation failed. Please try again.';
+
+        try {
+          const data = JSON.parse(text);
+          message = data.detail ||
+            data.error?.message ||
+            data.error ||
+            message;
+        } catch (_) {
+          if (text && text.length < 500) message = text;
+        }
+
+        return sendJson(res, upstream.status, { error: message });
+      }
+
+      const contentType = (
+        upstream.headers.get('content-type') || ''
+      ).split(';')[0].trim().toLowerCase();
+
+      if (!['image/png', 'image/jpeg', 'image/webp'].includes(contentType)) {
+        return sendJson(res, 502, {
+          error: 'The image service did not return a supported image format.'
+        });
+      }
+
+      const bytes = Buffer.from(await upstream.arrayBuffer());
+
+      if (!bytes.length) {
+        return sendJson(res, 502, {
+          error: 'The image service returned an empty image.'
+        });
+      }
+
+      res.writeHead(200, {
+        'Content-Type': contentType,
+        'Content-Length': bytes.length,
+        'Cache-Control': 'no-store',
+        'Content-Disposition': 'inline; filename="olyntaq-image"'
+      });
+
+      return res.end(bytes);
+    } catch (error) {
+      if (res.writableEnded || res.destroyed) return;
+
+      const status = error.statusCode || 500;
+      let message = 'Could not reach the OLYNTAQ AI service. Please try again.';
+
+      if (error.message === 'Request too large') {
+        message = 'Request is too large.';
+      } else if (error.name === 'TimeoutError') {
+        message = 'The AI service took too long to respond. Please try again.';
+      } else if (error instanceof SyntaxError) {
+        message = 'Invalid request data.';
+      }
+
+      return sendJson(res, status, { error: message });
+    }
   }
 
   if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -127,13 +190,12 @@ const server = http.createServer(async (req, res) => {
 
   try {
     urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
-  } catch {
+  } catch (_) {
     return sendJson(res, 400, { error: 'Invalid URL.' });
   }
 
   if (urlPath === '/') urlPath = '/index.html';
 
-  // Only serve the site's known public files.
   const allowedFiles = new Set([
     '/index.html',
     '/style.css',
@@ -141,13 +203,13 @@ const server = http.createServer(async (req, res) => {
   ]);
 
   if (!allowedFiles.has(urlPath)) {
-    return sendJson(res, 404, { error: 'Not found' });
+    return sendJson(res, 404, { error: 'Not found.' });
   }
 
   const target = path.join(PUBLIC_DIR, urlPath.slice(1));
 
-  fs.readFile(target, (err, data) => {
-    if (err) {
+  fs.readFile(target, (error, data) => {
+    if (error) {
       return sendJson(res, 404, {
         error: 'Website file missing: ' + path.basename(target)
       });
@@ -163,8 +225,41 @@ const server = http.createServer(async (req, res) => {
   });
 });
 
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    let finished = false;
+
+    req.on('data', chunk => {
+      if (finished) return;
+
+      body += chunk.toString('utf8');
+
+      if (Buffer.byteLength(body, 'utf8') > limit) {
+        finished = true;
+        const error = new Error('Request too large');
+        error.statusCode = 413;
+        reject(error);
+        req.destroy();
+      }
+    });
+
+    req.on('end', () => {
+      if (finished) return;
+      finished = true;
+      resolve(body);
+    });
+
+    req.on('error', error => {
+      if (finished) return;
+      finished = true;
+      reject(error);
+    });
+  });
+}
+
 function sendJson(res, status, data) {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.destroyed) return;
 
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
